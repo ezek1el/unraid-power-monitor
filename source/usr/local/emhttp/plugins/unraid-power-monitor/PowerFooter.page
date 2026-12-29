@@ -11,20 +11,19 @@ Link="nav-user"
  * und die Position dadurch vom letzten Aufrufer abhaengt.
  */
 
-$fpmCfgFile = '/boot/config/plugins/unraid-power-monitor/settings.cfg';
-$fpmCfg = is_file($fpmCfgFile) ? (@parse_ini_file($fpmCfgFile) ?: []) : [];
-$fpmCfg = array_change_key_case($fpmCfg, CASE_UPPER);
+require_once '/usr/local/emhttp/plugins/unraid-power-monitor/include/config.php';
+$fpmCfg = fpm_config();
 
 // Ohne Konfiguration keinen leeren Platzhalter anzeigen
-if (empty($fpmCfg['INFLUX_URL']) || empty($fpmCfg['DEVICE'])) return;
+if ($fpmCfg['INFLUX_URL'] === '' || $fpmCfg['DEVICE'] === '') return;
 ?>
 <script>
 (function () {
     'use strict';
 
-    var FPM_API  = '/plugins/unraid-power-monitor/include/api.php';
-    var FPM_WARN = <?= (float)($fpmCfg['WARN_WATT'] ?? 60) ?: 60 ?>;
-    var FPM_HIGH = <?= (float)($fpmCfg['HIGH_WATT'] ?? 100) ?: 100 ?>;
+    var FPM_API  = '/plugins/unraid-power-monitor/include/api.php?series=0';
+    var FPM_WARN = <?= $fpmCfg['WARN_WATT'] ?: 60 ?>;
+    var FPM_HIGH = <?= $fpmCfg['HIGH_WATT'] ?: 100 ?>;
 
     // Fusszeile ist auf jeder Seite sichtbar - gemaechliches Intervall genuegt
     var FPM_INTERVAL = 60000;
@@ -111,32 +110,48 @@ if (empty($fpmCfg['INFLUX_URL']) || empty($fpmCfg['DEVICE'])) return;
         return el;
     }
 
-    function fpmFooter() {
-        $.get(FPM_API + '?_=' + Date.now())
-            .done(function (d) {
-                if (typeof d === 'string') {
-                    try { d = JSON.parse(d); } catch (e) { d = null; }
-                }
-                if (!d || !d.ok) { return; }
+    /* Ohne aktuellen Wert steht der Eintrag grau da, der Grund steht im Tooltip. */
+    function show(d) {
+        var el = ensureSlot();
+        if (!el) { return; }
 
-                var el = ensureSlot();
-                if (!el) { return; }
+        var color = !d.ok || d.stale   ? 'grey-text'
+                  : d.watt >= FPM_HIGH ? 'red-text'
+                  : d.watt >= FPM_WARN ? 'orange-text'
+                  : '';
 
-                var w     = Number(d.watt);
-                var color = w >= FPM_HIGH ? 'red-text'
-                          : w >= FPM_WARN ? 'orange-text'
-                          : '';
-
-                el.title = buildTooltip(d);
-                el.innerHTML = "<i class='fa fa-bolt' style='margin-right:4px'></i>"
-                             + "<span class='" + color + "'>" + w.toFixed(1) + " W</span>";
-            })
-            .always(function () {
-                timers.fpmPower = setTimeout(fpmFooter, FPM_INTERVAL);
-            });
+        el.title = d.ok ? (d.stale ? 'Keine neuen Messwerte seit ' + Math.round(d.age / 60) + ' min\n' : '') + buildTooltip(d)
+                        : 'Stromverbrauch: ' + d.error;
+        el.innerHTML = "<i class='fa fa-bolt' style='margin-right:4px'></i>"
+                     + "<span class='" + color + "'>" + (d.ok ? num(d.watt, 1) : '--') + " W</span>";
     }
 
+    function poll() {
+        clearTimeout(timers.fpmPower);
+        timers.fpmPower = setTimeout(poll, FPM_INTERVAL);
+
+        // Im Hintergrund nicht abfragen; auf dem Dashboard liefert die Kachel die Werte mit
+        if (document.hidden || document.getElementById('fpmWatt')) { return; }
+
+        fetch(FPM_API, { cache: 'no-store' })
+            .then(function (r) { return r.json(); })
+            .catch(function (e) { return { ok: false, error: 'Abfrage fehlgeschlagen: ' + e.message }; })
+            .then(show);
+    }
+
+    var ready = false, latest = null;
+
+    document.addEventListener('fpm:data', function (e) {
+        latest = e.detail;
+        if (ready) { show(latest); }
+    });
+    document.addEventListener('visibilitychange', poll);
+
     // Kurz warten, bis Temperatur und Luefter ihre Eintraege angelegt haben
-    setTimeout(fpmFooter, 300);
+    setTimeout(function () {
+        ready = true;
+        if (latest) { show(latest); }
+        poll();
+    }, 300);
 })();
 </script>

@@ -1,142 +1,113 @@
 <?PHP
 /*
  * unraid-power-monitor - API-Backend
- * Fragt InfluxDB ab und liefert JSON fuer das Dashboard-Tile.
+ * Fragt InfluxDB ab und liefert JSON fuer Kachel, Statusleiste und Verbindungstest.
  *
  * GET-basiert, weil Unraid 7.x/nginx bei POST auf Plugin-Endpunkte zickt.
+ * series=0 laesst den Verlauf weg (Statusleiste).
  */
+require __DIR__ . '/config.php';
+
+const STALE_AFTER = 300;   // Sekunden ohne neuen Messwert, ab denen die Anzeige als veraltet gilt
+const MAX_POINTS  = 288;   // mehr kann der Graph nicht darstellen
 
 header('Content-Type: application/json; charset=utf-8');
-header('Cache-Control: no-store, no-cache, must-revalidate');
+header('X-Content-Type-Options: nosniff');
+header('Cache-Control: no-store');
 
-$cfgFile = '/boot/config/plugins/unraid-power-monitor/settings.cfg';
-
-$defaults = [
-    'INFLUX_URL'   => 'http://192.168.88.100:8086',
-    'INFLUX_DB'    => 'fritzbox',
-    'INFLUX_USER'  => '',
-    'INFLUX_PASS'  => '',
-    'DEVICE'       => 'steckdose_fileserver',
-    'PRICE_KWH'    => '0.2656',
-    'HISTORY_HRS'  => '6',
-];
-
-function loadConfig(string $path, array $defaults): array {
-    $cfg = $defaults;
-    if (is_file($path)) {
-        $parsed = @parse_ini_file($path);
-        if (is_array($parsed)) {
-            foreach ($parsed as $k => $v) {
-                $cfg[strtoupper($k)] = $v;
-            }
-        }
-    }
-    return $cfg;
+function respond(array $data): never {
+    echo json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
 }
 
-function influxQuery(array $cfg, string $query) {
-    $url = rtrim($cfg['INFLUX_URL'], '/') . '/query?' . http_build_query([
-        'db'    => $cfg['INFLUX_DB'],
-        'q'     => $query,
-        'epoch' => 'ms',
-    ]);
+function fail(string $message): never {
+    respond(['ok' => false, 'error' => $message]);
+}
 
-    $ch = curl_init($url);
+/* Schickt mehrere Abfragen in einem Aufruf ab. Liefert je Abfrage die Wertezeilen. */
+function influxQuery(array $cfg, array $queries): array {
+    if (!preg_match('~^https?://~i', $cfg['INFLUX_URL'])) {
+        fail('Die InfluxDB-URL muss mit http:// oder https:// beginnen');
+    }
+    $ch = curl_init(rtrim($cfg['INFLUX_URL'], '/') . '/query?' . http_build_query([
+        'db'    => $cfg['INFLUX_DB'],
+        'q'     => implode('; ', $queries),
+        'epoch' => 'ms',
+    ]));
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT        => 8,
         CURLOPT_CONNECTTIMEOUT => 4,
+        CURLOPT_PROXY          => '',   // sonst liefen Zugangsdaten ueber den "Outgoing Proxy" von Unraid
     ]);
-
     // Auth nur setzen, wenn konfiguriert - InfluxDB laeuft haeufig ohne
     if ($cfg['INFLUX_USER'] !== '') {
-        curl_setopt($ch, CURLOPT_USERPWD, $cfg['INFLUX_USER'] . ':' . $cfg['INFLUX_PASS']);
+        curl_setopt($ch, CURLOPT_USERNAME, $cfg['INFLUX_USER']);
+        curl_setopt($ch, CURLOPT_PASSWORD, $cfg['INFLUX_PASS']);
     }
 
     $body = curl_exec($ch);
-    $err  = curl_error($ch);
-    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    if ($body === false) fail('Verbindung zu InfluxDB fehlgeschlagen: ' . curl_error($ch));
 
-    if ($body === false) {
-        return ['error' => 'Verbindung zu InfluxDB fehlgeschlagen: ' . $err];
-    }
-    if ($code !== 200) {
-        return ['error' => "InfluxDB antwortete mit HTTP $code"];
-    }
-
+    $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $json = json_decode($body, true);
-    if (!is_array($json)) {
-        return ['error' => 'Antwort von InfluxDB nicht lesbar'];
+    if (!is_array($json['results'] ?? null) && !isset($json['error'])) {
+        fail("Unter der InfluxDB-URL antwortet keine InfluxDB 1.x (HTTP $code)");
     }
-    if (isset($json['error'])) {
-        return ['error' => 'InfluxDB: ' . $json['error']];
-    }
-    return $json;
+
+    // Fehler einzelner Abfragen (z.B. unbekannte Datenbank) meldet InfluxDB trotz HTTP 200
+    $error = $json['error'] ?? array_column($json['results'] ?? [], 'error')[0] ?? null;
+
+    // Bei mehreren Abfragen ueberschreibt InfluxDB die Ursache mit "not executed"; einzeln kommt sie an
+    if ($error === 'not executed' && count($queries) > 1) influxQuery($cfg, [$queries[0]]);
+
+    if ($error !== null || $code !== 200) fail("InfluxDB (HTTP $code): " . ($error ?? 'unbekannter Fehler'));
+
+    return array_map(fn($result) => $result['series'][0]['values'] ?? [], $json['results']);
 }
 
-/* Holt die Wertereihe aus einer InfluxDB-Antwort. Leeres Array, wenn nichts da. */
-function seriesValues(array $result): array {
-    return $result['results'][0]['series'][0]['values'] ?? [];
+$cfg   = fpm_config();
+$hours = $cfg['HISTORY_HRS'];
+$step  = (int)ceil($hours * 60 / MAX_POINTS);
+$from  = "FROM \"power\" WHERE \"device\"='{$cfg['DEVICE']}' AND time > now() -";
+
+// last() einzeln abfragen: bei zwei Funktionen in einem SELECT liefert InfluxDB als Zeitstempel 0
+$queries = [
+    "SELECT last(\"watt\") $from 7d",
+    "SELECT last(\"celsius\") $from 7d",
+    "SELECT mean(\"watt\"), min(\"watt\"), max(\"watt\") $from {$hours}h",
+];
+if (($_GET['series'] ?? '') !== '0') {
+    $queries[] = "SELECT mean(\"watt\") $from {$hours}h GROUP BY time({$step}m) fill(none)";
 }
+$result = influxQuery($cfg, $queries);
 
-$cfg    = loadConfig($cfgFile, $defaults);
-$device = preg_replace('/[^a-z0-9_]/', '', strtolower($cfg['DEVICE']));
-$hours  = max(1, min(168, (int)$cfg['HISTORY_HRS']));
-$price  = (float)$cfg['PRICE_KWH'];
+if (!$result[0]) fail("Keine Messwerte fuer '{$cfg['DEVICE']}' in den letzten 7 Tagen");
 
-/*
- * Eine Query mit mehreren Statements spart Round-Trips.
- * Reihenfolge: aktueller Wert, Durchschnitt/Min/Max, Verlauf.
- */
-$q = implode('; ', [
-    "SELECT last(\"watt\") AS watt, last(\"celsius\") AS celsius FROM \"power\" WHERE \"device\"='$device'",
-    "SELECT mean(\"watt\") AS avg, min(\"watt\") AS min, max(\"watt\") AS max FROM \"power\" WHERE \"device\"='$device' AND time > now() - {$hours}h",
-    "SELECT mean(\"watt\") FROM \"power\" WHERE \"device\"='$device' AND time > now() - {$hours}h GROUP BY time(5m) fill(none)",
-]);
+[$ts, $watt] = $result[0][0];
+[, $avg, $min, $max] = $result[2][0] ?? [null, null, null, null];
+$celsius = $result[1][0][1] ?? null;
+$age     = max(0, time() - intdiv($ts, 1000));
 
-$res = influxQuery($cfg, $q);
+// Aus dem Mittel hochrechnen: mit dem Momentanwert springen die Jahreskosten bei jeder Lastspitze
+$kwhYear = ($avg ?? $watt) * 24 * 365 / 1000;
 
-if (isset($res['error'])) {
-    echo json_encode(['ok' => false, 'error' => $res['error']]);
-    exit;
-}
+$round = fn($value, $digits) => $value === null ? null : round((float)$value, $digits);
 
-$cur  = $res['results'][0]['series'][0]['values'][0] ?? null;
-$agg  = $res['results'][1]['series'][0]['values'][0] ?? null;
-$hist = $res['results'][2]['series'][0]['values'] ?? [];
-
-if ($cur === null) {
-    echo json_encode([
-        'ok'    => false,
-        'error' => "Keine Daten fuer Geraet '$device' gefunden",
-    ]);
-    exit;
-}
-
-$watt = (float)($cur[1] ?? 0);
-
-/* Watt -> Euro/Jahr: W * 24h * 365d / 1000 * Preis */
-$costFactor = 24 * 365 / 1000 * $price;
-
-$series = [];
-foreach ($hist as $point) {
-    if ($point[1] === null) continue;
-    $series[] = ['t' => (int)$point[0], 'w' => round((float)$point[1], 2)];
-}
-
-echo json_encode([
+respond([
     'ok'       => true,
-    'device'   => $device,
-    'ts'       => (int)($cur[0] ?? 0),
-    'watt'     => round($watt, 2),
-    'celsius'  => $cur[2] !== null ? round((float)$cur[2], 1) : null,
-    'avg'      => $agg && $agg[1] !== null ? round((float)$agg[1], 2) : null,
-    'min'      => $agg && $agg[2] !== null ? round((float)$agg[2], 2) : null,
-    'max'      => $agg && $agg[3] !== null ? round((float)$agg[3], 2) : null,
-    'eur_year' => round($watt * $costFactor, 2),
-    'kwh_year' => round($watt * 24 * 365 / 1000, 1),
+    'device'   => $cfg['DEVICE'],
+    'age'      => $age,
+    'stale'    => $age > STALE_AFTER,
+    'watt'     => $round($watt, 2),
+    'celsius'  => $round($celsius, 1),
+    'avg'      => $round($avg, 2),
+    'min'      => $round($min, 2),
+    'max'      => $round($max, 2),
+    'kwh_year' => $round($kwhYear, 1),
+    'eur_year' => $round($kwhYear * $cfg['PRICE_KWH'], 2),
     'hours'    => $hours,
-    'price'    => $price,
-    'series'   => $series,
+    'step'     => $step,
+    'price'    => $cfg['PRICE_KWH'],
+    'series'   => array_map(fn($p) => ['t' => $p[0], 'w' => $round($p[1], 2)], $result[3] ?? []),
 ]);

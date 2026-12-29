@@ -7,29 +7,8 @@ Icon="bolt"
 /*
  * unraid-power-monitor - Einstellungen
  */
-$cfgDir  = '/boot/config/plugins/unraid-power-monitor';
-$cfgFile = "$cfgDir/settings.cfg";
-
-$defaults = [
-    'INFLUX_URL'  => 'http://192.168.88.100:8086',
-    'INFLUX_DB'   => 'fritzbox',
-    'INFLUX_USER' => '',
-    'INFLUX_PASS' => '',
-    'DEVICE'      => 'steckdose_fileserver',
-    'PRICE_KWH'   => '0.2656',
-    'HISTORY_HRS' => '6',
-    'REFRESH'     => '30',
-    'WARN_WATT'   => '60',
-    'HIGH_WATT'   => '100',
-];
-
-$cfg = $defaults;
-if (is_file($cfgFile)) {
-    $parsed = @parse_ini_file($cfgFile);
-    if (is_array($parsed)) {
-        foreach ($parsed as $k => $v) $cfg[strtoupper($k)] = $v;
-    }
-}
+require_once '/usr/local/emhttp/plugins/unraid-power-monitor/include/config.php';
+$cfg = fpm_config();
 ?>
 
 <form markdown="1" name="fpm_settings" method="POST"
@@ -39,7 +18,7 @@ if (is_file($cfgFile)) {
 InfluxDB-URL:
 : <input type="text" name="INFLUX_URL" value="<?= htmlspecialchars($cfg['INFLUX_URL']) ?>" style="width:280px">
 
-> Basis-URL der InfluxDB, z.&nbsp;B. `http://192.168.88.100:8086`.
+> Basis-URL der InfluxDB. Laeuft sie auf diesem Server, ist `http://127.0.0.1:8086` richtig und bleibt auch nach einem Wechsel der Server-IP gueltig.
 
 Datenbank:
 : <input type="text" name="INFLUX_DB" value="<?= htmlspecialchars($cfg['INFLUX_DB']) ?>">
@@ -47,17 +26,17 @@ Datenbank:
 > Name der Datenbank, in die der Collector schreibt.
 
 Benutzer (optional):
-: <input type="text" name="INFLUX_USER" value="<?= htmlspecialchars($cfg['INFLUX_USER']) ?>">
+: <input type="text" name="INFLUX_USER" value="<?= htmlspecialchars($cfg['INFLUX_USER']) ?>" autocomplete="off">
 
 Passwort (optional):
-: <input type="password" name="INFLUX_PASS" value="<?= htmlspecialchars($cfg['INFLUX_PASS']) ?>">
+: <input type="password" name="INFLUX_PASS" value="<?= htmlspecialchars($cfg['INFLUX_PASS']) ?>" autocomplete="new-password">
 
 > Nur ausfuellen, wenn die InfluxDB Authentifizierung verlangt. Leer lassen bei offener Instanz.
 
 Geraet:
 : <input type="text" name="DEVICE" value="<?= htmlspecialchars($cfg['DEVICE']) ?>" style="width:280px">
 
-> Tag-Wert `device` in InfluxDB, z.&nbsp;B. `steckdose_fileserver`.
+> Name der Steckdose in der FRITZ!Box oder Tag-Wert `device` in InfluxDB, z.&nbsp;B. `steckdose_fileserver`.
 
 Strompreis (&euro;/kWh):
 : <input type="number" step="0.0001" min="0" name="PRICE_KWH" value="<?= htmlspecialchars($cfg['PRICE_KWH']) ?>">
@@ -101,25 +80,21 @@ Schwelle rot (W):
 <script>
 function fpmTest() {
     var out = document.getElementById('fpmTestOut');
-    out.innerHTML = '<em>Teste Verbindung &hellip;</em>';
 
-    fetch('/plugins/unraid-power-monitor/include/api.php?_=' + Date.now(),
-          { cache: 'no-store' })
+    // Nur textContent: in Fehlermeldungen steht Text, den der angefragte Server frei bestimmt
+    function show(text, color) {
+        out.textContent = text;
+        out.style.color = color;
+    }
+
+    show('Teste gespeicherte Einstellungen \u2026', '');
+    fetch('/plugins/unraid-power-monitor/include/api.php', { cache: 'no-store' })
         .then(function (r) { return r.json(); })
         .then(function (d) {
-            if (d && d.ok) {
-                out.innerHTML =
-                    '<span style="color:#4ea24e">Verbindung erfolgreich.</span> '
-                    + 'Aktuell <b>' + d.watt + ' W</b> fuer <code>' + d.device + '</code>, '
-                    + d.series.length + ' Messpunkte im Verlauf.';
-            } else {
-                out.innerHTML = '<span style="color:#e0605e">Fehler: '
-                    + (d && d.error ? d.error : 'unbekannt') + '</span>';
-            }
+            if (!d.ok) { throw new Error(d.error); }
+            show('Verbindung erfolgreich. ' + d.device + ': ' + d.watt + ' W, letzter Messwert vor '
+                 + d.age + ' s, ' + d.series.length + ' Punkte im Verlauf.', d.stale ? '#d8a013' : '#4ea24e');
         })
-        .catch(function (e) {
-            out.innerHTML = '<span style="color:#e0605e">Abfrage fehlgeschlagen: '
-                + e.message + '</span>';
-        });
+        .catch(function (e) { show('Fehler: ' + e.message, '#e0605e'); });
 }
 </script>

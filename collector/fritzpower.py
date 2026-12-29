@@ -8,7 +8,10 @@ import base64
 import hashlib
 import os
 import re
+import socket
+import struct
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -21,6 +24,7 @@ SID_CACHE = "/tmp/fritzpower.sid"
 LOGIN_PAUSE = "/tmp/fritzpower.pause"
 
 TIMEOUT = 10            # Sekunden je HTTP-Anfrage
+MAX_RESPONSE = 4 << 20  # Byte, eine Geraeteliste hat wenige KB
 SID_TTL = 19 * 60       # die Box haelt eine SID 20 min, jeder Zugriff verlaengert sie
 MAX_BLOCK_WAIT = 15     # so lange wird eine Login-Sperre der Box abgewartet
 RETRY_AFTER_FAIL = 300  # Pause nach abgelehntem Login
@@ -30,6 +34,30 @@ FIELDS = ("watt", "volt", "energy_wh", "celsius")
 
 class CollectorError(Exception):
     """Erwartbarer Fehler: wird als eine Zeile gemeldet, ohne Traceback."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib reicht Zugangsdaten an das Ziel einer Weiterleitung durch, deshalb keiner folgen."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+# FRITZ!Box und InfluxDB stehen im LAN: auch keinen Proxy aus http_proxy verwenden
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+
+
+def default_gateway():
+    """Adresse des Standardgateways, im Heimnetz ist das die FRITZ!Box."""
+    routes = []
+    with open("/proc/net/route", encoding="ascii") as f:
+        for line in f.read().splitlines()[1:]:
+            _, target, gateway, _, _, _, metric, mask = line.split()[:8]
+            if int(target, 16) == int(mask, 16) == 0 and int(gateway, 16):
+                routes.append((int(metric), int(gateway, 16)))
+    if not routes:
+        raise CollectorError("Kein Standardgateway gefunden, bitte FB_HOST in der Config setzen")
+    return socket.inet_ntoa(struct.pack("=L", min(routes)[1]))
 
 
 def load_config(path):
@@ -44,10 +72,11 @@ def load_config(path):
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
             cfg[key] = value
-    required = ("FB_HOST", "FB_USER", "FB_PASS", "INFLUX_URL", "INFLUX_DB")
+    required = ("FB_USER", "FB_PASS", "INFLUX_URL", "INFLUX_DB")
     missing = [key for key in required if key not in cfg]
     if missing:
         raise CollectorError(f"In {path} fehlt: {', '.join(missing)}")
+    cfg["FB_HOST"] = cfg.get("FB_HOST") or default_gateway()
     return cfg
 
 
@@ -58,8 +87,8 @@ def read_text(path):
 
 def write_private(path, text):
     """Schreibt atomar und nur fuer den Besitzer lesbar."""
-    tmp = f"{path}.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    # mkstemp statt festem Namen: in /tmp koennte ein anderer Benutzer die Datei sonst vorab anlegen
+    fd, tmp = tempfile.mkstemp(prefix="fritzpower.", dir=os.path.dirname(path))
     with os.fdopen(fd, "w") as f:
         f.write(text)
     os.replace(tmp, path)
@@ -67,16 +96,19 @@ def write_private(path, text):
 
 def http(url, data=None, headers=None):
     req = urllib.request.Request(url, data=data, headers=headers or {})
+    host = urllib.parse.urlsplit(url).hostname
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return resp.read()
+        with OPENER.open(req, timeout=TIMEOUT) as resp:
+            body = resp.read(MAX_RESPONSE + 1)
     except urllib.error.HTTPError:
         raise  # Statuscode wertet der Aufrufer aus
     except (OSError, HTTPException) as e:
         # HTTPException: Verbindung steht, aber die Antwort bricht ab oder ist kein HTTP
-        host = urllib.parse.urlsplit(url).hostname
         detail = getattr(e, "reason", None) or str(e) or type(e).__name__
         raise CollectorError(f"{host} nicht erreichbar: {detail}") from None
+    if len(body) > MAX_RESPONSE:
+        raise CollectorError(f"Antwort von {host} ist unplausibel gross, abgebrochen")
+    return body
 
 
 def login_response(challenge, password):
@@ -210,7 +242,7 @@ def parse_devices(xml_bytes):
         pm = dev.find("powermeter")
         if pm is None:
             continue  # kein Messgeraet, ueberspringen
-        ain = dev.get("identifier", "").replace(" ", "")
+        ain = re.sub(r"[^A-Za-z0-9:_-]", "", dev.get("identifier", ""))
         out.append({
             "name": slug(dev.findtext("name") or "") or ain,
             "ain": ain,
@@ -241,7 +273,7 @@ def write_influx(cfg, payload):
     try:
         http(f"{cfg['INFLUX_URL'].rstrip('/')}/write?{query}", payload.encode(), headers)
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace").strip()
+        detail = e.headers.get("Location") or e.read().decode(errors="replace").strip()
         raise CollectorError(f"InfluxDB lehnt den Schreibvorgang ab (HTTP {e.code}): {detail}") from None
 
 

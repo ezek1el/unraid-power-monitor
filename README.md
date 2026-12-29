@@ -4,16 +4,17 @@ Unraid-Plugin, das den Stromverbrauch einer FRITZ!Smart Energy Steckdose im
 Dashboard anzeigt. Die Daten kommen aus einer InfluxDB, die von einem
 Collector-Script befüllt wird.
 
-![Version](https://img.shields.io/badge/version-2026.08.01-blue)
+![Version](https://img.shields.io/badge/version-2026.12.29-blue)
 ![Unraid](https://img.shields.io/badge/unraid-%3E%3D6.12-orange)
 
 ## Was es zeigt
 
 - Aktuelle Leistung in Watt, farbcodiert nach frei wählbaren Schwellen
+- Alter des Messwerts, veraltete Werte erscheinen grau
 - Sparkline über den gewählten Zeitraum
 - Mittel-, Min- und Maximalwert
 - Temperatur der Steckdose
-- Hochrechnung auf kWh und Euro pro Jahr
+- Hochrechnung auf kWh und Euro pro Jahr, berechnet aus dem Mittelwert
 
 ## Voraussetzungen
 
@@ -30,8 +31,8 @@ https://raw.githubusercontent.com/ezek1el/unraid-power-monitor/main/unraid-power
 ```
 
 Anschließend unter **Settings → Power Monitor** konfigurieren.
-Der Button *Verbindung testen* prüft, ob InfluxDB antwortet und Daten
-für das angegebene Gerät vorliegen.
+Der Button *Verbindung testen* prüft mit den gespeicherten Einstellungen, ob
+InfluxDB antwortet und Daten für das angegebene Gerät vorliegen.
 
 ## Datenformat
 
@@ -39,7 +40,7 @@ Das Plugin erwartet ein Measurement `power` mit einem Tag `device` und
 den Feldern `watt` sowie optional `celsius`:
 
 ```
-power,device=steckdose_fileserver,ain=116300401843 watt=41.05,volt=237.0,energy_wh=2046608,celsius=21.5
+power,device=steckdose_fileserver,ain=116300000000 watt=41.05,volt=237.0,energy_wh=2046608,celsius=21.5
 ```
 
 ## Collector
@@ -50,16 +51,25 @@ funktionierende Variante liegt unter [`collector/fritzpower.py`](collector/fritz
 Konfiguration nach `/mnt/cache/appdata/fritzpower/config`:
 
 ```ini
-FB_HOST=192.168.178.1
 FB_USER=<username>
 FB_PASS=<password>
-INFLUX_URL=http://192.168.178.10:8086
+INFLUX_URL=http://127.0.0.1:8086
 INFLUX_DB=fritzbox
 ```
 
-Rechte einschränken, da das Passwort im Klartext steht:
+| Schlüssel | Bedeutung |
+|---|---|
+| `FB_HOST` | Adresse der FRITZ!Box. Ohne Angabe wird das Standardgateway verwendet |
+| `FB_USER`, `FB_PASS` | FRITZ!Box-Benutzer. Die Berechtigung *Smart Home* genügt |
+| `INFLUX_URL` | `http://127.0.0.1:8086`, wenn InfluxDB auf demselben Server läuft |
+| `INFLUX_USER`, `INFLUX_PASS` | Nur bei InfluxDB mit Anmeldung |
+
+Das Script läuft als root und die Konfiguration enthält ein Kennwort im
+Klartext, deshalb darf nur root an den Ordner:
 
 ```bash
+chown -R root:root /mnt/cache/appdata/fritzpower
+chmod 700 /mnt/cache/appdata/fritzpower
 chmod 600 /mnt/cache/appdata/fritzpower/config
 ```
 
@@ -69,6 +79,12 @@ Datenbank anlegen:
 docker exec -it Influxdb influx -execute "CREATE DATABASE fritzbox"
 ```
 
+Probelauf, der nur anzeigt und nichts schreibt:
+
+```bash
+python3 /mnt/cache/appdata/fritzpower/fritzpower.py -n
+```
+
 Als User-Script mit Cron `* * * * *` einrichten:
 
 ```bash
@@ -76,10 +92,27 @@ Als User-Script mit Cron `* * * * *` einrichten:
 python3 /mnt/cache/appdata/fritzpower/fritzpower.py
 ```
 
-### Hinweis zum FRITZ!Box-Benutzer
+## InfluxDB absichern
 
-Für den Collector genügt ein Benutzer mit der Berechtigung
-*Smart-Home-Geräte steuern*. Ein Konto mit Vollzugriff ist nicht nötig.
+InfluxDB 1.x läuft ohne weitere Einstellung ohne Anmeldung: Jedes Gerät im Netz
+kann Daten lesen, ändern und löschen. Greifen nur Dienste auf dem Server selbst
+zu, genügt es, den Port an den Server zu binden: Im Docker-Template den Port
+8086 entfernen und unter *Extra Parameters* `-p 127.0.0.1:8086:8086` eintragen.
+Container im selben Docker-Netz erreichen die Datenbank weiterhin über ihren Namen.
+
+Sollen andere Geräte zugreifen, erst getrennte Benutzer anlegen und danach die
+Anmeldung mit der Umgebungsvariable `INFLUXDB_HTTP_AUTH_ENABLED=true` einschalten:
+
+```sql
+CREATE USER admin WITH PASSWORD '<password>' WITH ALL PRIVILEGES
+CREATE USER collector WITH PASSWORD '<password>'
+GRANT WRITE ON fritzbox TO collector
+CREATE USER dashboard WITH PASSWORD '<password>'
+GRANT READ ON fritzbox TO dashboard
+```
+
+`collector` gehört in die Konfiguration des Collectors, `dashboard` in die
+Einstellungen des Plugins.
 
 ## Lizenz
 

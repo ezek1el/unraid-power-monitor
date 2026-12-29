@@ -8,11 +8,10 @@ Cond="version_compare(parse_ini_file('/etc/unraid-version')['version'],'6.11.9',
  * auftaucht und per Drag&Drop sortierbar ist.
  */
 
-$fpmCfgFile = '/boot/config/plugins/unraid-power-monitor/settings.cfg';
-$fpmCfg = is_file($fpmCfgFile) ? (@parse_ini_file($fpmCfgFile) ?: []) : [];
-$fpmCfg = array_change_key_case($fpmCfg, CASE_UPPER);
+require_once '/usr/local/emhttp/plugins/unraid-power-monitor/include/config.php';
+$fpmCfg = fpm_config();
 
-$fpmConfigured = !empty($fpmCfg['INFLUX_URL']) && !empty($fpmCfg['DEVICE']);
+$fpmConfigured = $fpmCfg['INFLUX_URL'] !== '' && $fpmCfg['DEVICE'] !== '';
 
 ob_start();
 
@@ -87,6 +86,7 @@ if (!$fpmConfigured):
 .fpm-lvl-ok   { color: #4ea24e; }
 .fpm-lvl-warn { color: #d8a013; }
 .fpm-lvl-high { color: #e0605e; }
+.fpm-lvl-old  { opacity: .4; }
 </style>
 
 <div class="fpm-wrap">
@@ -96,7 +96,7 @@ if (!$fpmConfigured):
         <div class="fpm-now" id="fpmLvl">
             <span id="fpmWatt">--</span><small>W</small>
         </div>
-        <div class="fpm-cost">
+        <div class="fpm-cost" title="Hochgerechnet aus dem Mittelwert des Verlaufs">
             <b id="fpmEur">--</b> &euro;/Jahr<br>
             <span id="fpmKwh">--</span> kWh/Jahr
         </div>
@@ -131,9 +131,9 @@ if (!$fpmConfigured):
     'use strict';
 
     var API     = '/plugins/unraid-power-monitor/include/api.php';
-    var REFRESH = <?= (int)($fpmCfg['REFRESH'] ?? 30) ?: 30 ?> * 1000;
-    var WARN    = <?= (float)($fpmCfg['WARN_WATT'] ?? 60) ?: 60 ?>;
-    var HIGH    = <?= (float)($fpmCfg['HIGH_WATT'] ?? 100) ?: 100 ?>;
+    var REFRESH = <?= $fpmCfg['REFRESH'] ?> * 1000;
+    var WARN    = <?= $fpmCfg['WARN_WATT'] ?: 60 ?>;
+    var HIGH    = <?= $fpmCfg['HIGH_WATT'] ?: 100 ?>;
 
     var timer = null;
 
@@ -144,12 +144,10 @@ if (!$fpmConfigured):
         return Number(v).toFixed(digits === undefined ? 1 : digits);
     }
 
-    function relAge(ts) {
-        if (!ts) return '';
-        var s = Math.max(0, Math.round((Date.now() - ts) / 1000));
-        if (s < 90)   return 'vor ' + s + ' s';
-        if (s < 5400) return 'vor ' + Math.round(s / 60) + ' min';
-        return 'vor ' + Math.round(s / 3600) + ' h';
+    function duration(s) {
+        if (s < 90)   return s + ' s';
+        if (s < 5400) return Math.round(s / 60) + ' min';
+        return Math.round(s / 3600) + ' h';
     }
 
     /* Rundet auf einen "huebschen" Skalenwert auf/ab. */
@@ -167,7 +165,7 @@ if (!$fpmConfigured):
     }
 
     /* Zeichnet Gitter, Flaeche und Linie; beschriftet die Achsen. */
-    function sparkline(points, hours) {
+    function sparkline(points, hours, interval) {
         var svg = $('fpmSpark');
         if (!svg) return;
         var area = svg.querySelector('path.area');
@@ -185,7 +183,8 @@ if (!$fpmConfigured):
         var xs = points.map(function (p) { return p.t; });
         var ys = points.map(function (p) { return p.w; });
 
-        var xMin = Math.min.apply(null, xs), xMax = Math.max.apply(null, xs);
+        // Achse ueber den ganzen Zeitraum, auch wenn erst ein Teil davon Daten hat
+        var xMax = xs[xs.length - 1], xMin = Math.min(xs[0], xMax - hours * 3600000);
         var yLo  = Math.min.apply(null, ys), yHi  = Math.max.apply(null, ys);
 
         // Auf runde Werte erweitern, damit die Achse lesbare Zahlen zeigt
@@ -213,13 +212,19 @@ if (!$fpmConfigured):
         }
         grid.innerHTML = g;
 
-        var d = '';
+        // Fehlen Messwerte (Server oder Collector aus), bricht die Linie ab statt die Luecke zu ueberbruecken
+        var gap = Math.max(5, 3 * interval) * 60000;
+        var d = '', a = '';
         points.forEach(function (p, i) {
-            d += (i === 0 ? 'M' : 'L') + px(p.t).toFixed(1) + ',' + py(p.w).toFixed(1);
+            var x = px(p.t).toFixed(1), y = py(p.w).toFixed(1);
+            var first = i === 0 || p.t - points[i - 1].t > gap;
+            var last  = i === points.length - 1 || points[i + 1].t - p.t > gap;
+            d += (first ? 'M' : 'L') + x + ',' + y;
+            a += (first ? 'M' + x + ',' + H : '') + 'L' + x + ',' + y + (last ? 'L' + x + ',' + H + 'Z' : '');
         });
 
         line.setAttribute('d', d);
-        area.setAttribute('d', d + 'L' + W + ',' + H + 'L0,' + H + 'Z');
+        area.setAttribute('d', a);
 
         // Achsenbeschriftung
         var dec = step < 1 ? 1 : 0;
@@ -232,8 +237,9 @@ if (!$fpmConfigured):
     function level(watt) {
         var el = $('fpmLvl');
         if (!el) return;
-        el.classList.remove('fpm-lvl-ok', 'fpm-lvl-warn', 'fpm-lvl-high');
-        el.classList.add(watt >= HIGH ? 'fpm-lvl-high'
+        el.classList.remove('fpm-lvl-ok', 'fpm-lvl-warn', 'fpm-lvl-high', 'fpm-lvl-old');
+        el.classList.add(watt === null ? 'fpm-lvl-old'
+                       : watt >= HIGH ? 'fpm-lvl-high'
                        : watt >= WARN ? 'fpm-lvl-warn'
                        : 'fpm-lvl-ok');
     }
@@ -252,21 +258,30 @@ if (!$fpmConfigured):
         $('fpmKwh').textContent   = fmt(d.kwh_year, 0);
         $('fpmAvg').textContent   = fmt(d.avg);
         $('fpmTemp').textContent  = fmt(d.celsius);
-        $('fpmAge').textContent   = relAge(d.ts);
+        $('fpmAge').textContent   = 'vor ' + duration(d.age);
+        if (d.stale) showError('Keine neuen Messwerte, der letzte ist ' + duration(d.age) + ' alt');
 
-        level(d.watt);
-        sparkline(d.series, d.hours);
+        level(d.stale ? null : d.watt);
+        sparkline(d.series, d.hours, d.step);
+    }
+
+    function show(d) {
+        if (d.ok) {
+            render(d);
+        } else {
+            showError(d.error);
+            level(null);
+        }
+        // Die Statusleiste uebernimmt diese Werte, statt selbst abzufragen
+        document.dispatchEvent(new CustomEvent('fpm:data', { detail: d }));
     }
 
     function poll() {
         if (!$('fpmWatt')) return;   // Kachel ausgeblendet
         fetch(API + '?_=' + Date.now(), { cache: 'no-store' })
             .then(function (r) { return r.json(); })
-            .then(function (d) {
-                if (d && d.ok) { render(d); }
-                else { showError(d && d.error ? d.error : 'Unbekannter Fehler'); }
-            })
-            .catch(function (e) { showError('Abfrage fehlgeschlagen: ' + e.message); });
+            .catch(function (e) { return { ok: false, error: 'Abfrage fehlgeschlagen: ' + e.message }; })
+            .then(show);
     }
 
     function start() {
