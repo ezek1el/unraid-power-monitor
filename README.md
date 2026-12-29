@@ -4,7 +4,7 @@ Unraid-Plugin, das den Stromverbrauch einer FRITZ!Smart Energy Steckdose im
 Dashboard anzeigt. Die Daten kommen aus einer InfluxDB, die von einem
 Collector-Script befüllt wird.
 
-![Version](https://img.shields.io/badge/version-2026.12.29-blue)
+![Version](https://img.shields.io/badge/version-2026.12.29a-blue)
 ![Unraid](https://img.shields.io/badge/unraid-%3E%3D6.12-orange)
 
 ## Was es zeigt
@@ -19,7 +19,7 @@ Collector-Script befüllt wird.
 ## Voraussetzungen
 
 - InfluxDB 1.x, erreichbar vom Unraid-Server
-- Ein Collector, der Messwerte in die Datenbank schreibt (siehe unten)
+- Plugin *User Scripts*, das den mitgelieferten Collector jede Minute startet
 - FRITZ!Box mit mindestens einer FRITZ!Smart Energy Steckdose
 
 ## Installation
@@ -45,8 +45,8 @@ power,device=steckdose_fileserver,ain=116300000000 watt=41.05,volt=237.0,energy_
 
 ## Collector
 
-Das Plugin liest nur — Daten sammelt ein separates Script. Eine
-funktionierende Variante liegt unter [`collector/fritzpower.py`](collector/fritzpower.py).
+Der Collector liest die Steckdosen aus der FRITZ!Box und schreibt die Messwerte in
+die InfluxDB. Er wird mit dem Plugin installiert und läuft mit dem PHP von Unraid.
 
 Konfiguration nach `/mnt/cache/appdata/fritzpower/config`:
 
@@ -64,8 +64,8 @@ INFLUX_DB=fritzbox
 | `INFLUX_URL` | `http://127.0.0.1:8086`, wenn InfluxDB auf demselben Server läuft |
 | `INFLUX_USER`, `INFLUX_PASS` | Nur bei InfluxDB mit Anmeldung |
 
-Das Script läuft als root und die Konfiguration enthält ein Kennwort im
-Klartext, deshalb darf nur root an den Ordner:
+Die Konfiguration enthält ein Kennwort im Klartext, deshalb darf nur root an den
+Ordner:
 
 ```bash
 chown -R root:root /mnt/cache/appdata/fritzpower
@@ -82,15 +82,18 @@ docker exec -it Influxdb influx -execute "CREATE DATABASE fritzbox"
 Probelauf, der nur anzeigt und nichts schreibt:
 
 ```bash
-python3 /mnt/cache/appdata/fritzpower/fritzpower.py -n
+php /usr/local/emhttp/plugins/unraid-power-monitor/scripts/collector.php -n
 ```
 
 Als User-Script mit Cron `* * * * *` einrichten:
 
 ```bash
 #!/bin/bash
-python3 /mnt/cache/appdata/fritzpower/fritzpower.py
+php /usr/local/emhttp/plugins/unraid-power-monitor/scripts/collector.php
 ```
+
+Das Script nicht nach `appdata` kopieren: Wer dort schreiben darf, könnte es
+austauschen, und Cron führt es als root aus. In den Plugin-Ordner schreibt nur root.
 
 ## InfluxDB absichern
 

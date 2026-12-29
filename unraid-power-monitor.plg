@@ -2,8 +2,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "unraid-power-monitor">
 <!ENTITY author    "ezek1el3000">
-<!ENTITY version   "2026.12.29">
-<!ENTITY sha256    "ae5a6a570ed6bf3076e74cae3a05a8074c117e044631f75c69caf06572a4d933">
+<!ENTITY version   "2026.12.29a">
+<!ENTITY sha256    "8d6ba2238352b0edd4907191a0ed318ab9083eac88fa7dfd1abb4f440c007439">
 <!ENTITY launch    "Settings/PowerSettings">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/ezek1el/unraid-power-monitor/main">
 <!ENTITY pluginURL "&gitURL;/&name;.plg">
@@ -23,6 +23,9 @@
         icon="bolt">
 
 <CHANGES>
+###2026.12.29a
+- Collector gehoert zum Plugin und laeuft mit dem PHP von Unraid, Python ist nicht mehr noetig (Einrichtung siehe README)
+
 ###2026.12.29
 - Sicherheit: Fehlertexte der InfluxDB werden nicht mehr als HTML in die Einstellungsseite geschrieben
 - Sicherheit: Paketdateien gehoeren root, der Download wird per SHA256 geprueft

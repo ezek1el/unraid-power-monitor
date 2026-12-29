@@ -24,7 +24,6 @@ echo "Pruefe Syntax ..."
 find "$SRC" -type f | while read -r file; do
     php -l "$file" >/dev/null || { echo "Syntaxfehler in $file"; exit 1; }
 done
-python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$ROOT/collector/fritzpower.py"
 
 echo "Baue $PKG ..."
 find "$SRC" -type d -exec chmod 755 {} +

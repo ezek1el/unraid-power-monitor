@@ -4,6 +4,12 @@
  * Einzige Stelle, an der settings.cfg gelesen und geprueft wird.
  */
 
+/* Macht aus dem Namen in der FRITZ!Box den Tag-Wert in InfluxDB: Steckdose Küche -> steckdose_kueche */
+function fpm_slug(string $name): string {
+    $name = strtr(mb_strtolower($name), ['ä' => 'ae', 'ö' => 'oe', 'ü' => 'ue', 'ß' => 'ss']);
+    return preg_replace('/[^a-z0-9_]/u', '_', $name);
+}
+
 function fpm_config(): array {
     $cfg = [
         'INFLUX_URL'  => 'http://127.0.0.1:8086',
@@ -32,10 +38,8 @@ function fpm_config(): array {
     $cfg['HISTORY_HRS'] = max(1, min(168, (int)$cfg['HISTORY_HRS']));
     $cfg['REFRESH']     = max(10, min(300, (int)$cfg['REFRESH']));
 
-    // Gleiche Umformung wie slug() im Collector: der Name aus der FRITZ!Box darf direkt eingetragen werden.
-    // Uebrig bleiben nur a-z, 0-9 und _, damit ist der Wert auch in der Abfrage unbedenklich.
-    $umlauts = ['ä' => 'ae', 'ö' => 'oe', 'ü' => 'ue', 'Ä' => 'ae', 'Ö' => 'oe', 'Ü' => 'ue', 'ß' => 'ss'];
-    $cfg['DEVICE'] = preg_replace('/[^a-z0-9_]/', '_', strtolower(strtr(trim($cfg['DEVICE']), $umlauts)));
+    // Uebrig bleiben nur a-z, 0-9 und _, damit ist der Wert auch in der Abfrage unbedenklich
+    $cfg['DEVICE'] = fpm_slug(trim($cfg['DEVICE']));
 
     return $cfg;
 }
