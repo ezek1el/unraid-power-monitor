@@ -102,6 +102,9 @@ kann Daten lesen, ändern und löschen. Greifen nur Dienste auf dem Server selbs
 zu, genügt es, den Port an den Server zu binden: Im Docker-Template den Port
 8086 entfernen und unter *Extra Parameters* `-p 127.0.0.1:8086:8086` eintragen.
 Container im selben Docker-Netz erreichen die Datenbank weiterhin über ihren Namen.
+Collector und Plugin müssen dafür `http://127.0.0.1:8086` als URL verwenden. Vor
+Docker 28.0.0 bleibt der Port trotz der Bindung für Geräte im selben Netzsegment
+erreichbar.
 
 Sollen andere Geräte zugreifen, erst getrennte Benutzer anlegen und danach die
 Anmeldung mit der Umgebungsvariable `INFLUXDB_HTTP_AUTH_ENABLED=true` einschalten:
